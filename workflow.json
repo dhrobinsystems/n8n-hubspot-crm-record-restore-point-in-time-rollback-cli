@@ -1,0 +1,332 @@
+{
+  "name": "n8n-hubspot-crm-record-restore-point-in-time-rollback-cli",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "hubspot-pit-rollback",
+        "authentication": "headerAuth",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "b1c2d3e4-0001-4000-8000-000000000001",
+      "name": "Rollback API / CLI Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1040,
+        240
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "YOUR_WEBHOOK_HEADER_AUTH_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "id": "b1c2d3e4-0002-4000-8000-000000000002",
+      "name": "Manual Sandbox Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -1040,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize and validate CLI / Webhook / Manual inputs. SANDBOX_MODE (env) is the master safety switch.\nconst rawItem = $input.first()?.json || {};\nconst payload = rawItem.body && typeof rawItem.body === 'object' ? rawItem.body : rawItem;\n\nconst isTrue = (v) => v === true || String(v).trim().toLowerCase() === 'true';\nconst isFalse = (v) => v === false || String(v).trim().toLowerCase() === 'false';\nconst toList = (v) => {\n  if (Array.isArray(v)) return v.map((x) => String(x).trim()).filter(Boolean);\n  if (typeof v === 'string') return v.split(',').map((x) => x.trim()).filter(Boolean);\n  return [];\n};\nconst clamp = (value, fallback, min, max) => {\n  const n = Number(value);\n  return Math.max(min, Math.min(max, Number.isFinite(n) ? n : fallback));\n};\n\nconst allowedTypes = ['contacts', 'companies', 'deals'];\nconst objectType = String(payload.objectType || $env.HUBSPOT_DEFAULT_OBJECT_TYPE || 'contacts')\n  .trim()\n  .toLowerCase();\nif (!allowedTypes.includes(objectType)) {\n  throw new Error(`Invalid objectType \"${objectType}\". Allowed values: ${allowedTypes.join(', ')}.`);\n}\n\nconst rawTimestamp = payload.targetTimestamp || $env.HUBSPOT_DEFAULT_TARGET_TIMESTAMP || '';\nconst parsedTs = Date.parse(rawTimestamp);\nif (!rawTimestamp || Number.isNaN(parsedTs)) {\n  throw new Error(\n    `Invalid or missing targetTimestamp \"${rawTimestamp}\". Provide a valid ISO-8601 timestamp (e.g., 2026-11-30T08:00:00.000Z).`\n  );\n}\nif (parsedTs > Date.now()) {\n  throw new Error('targetTimestamp must be in the past.');\n}\nconst targetTimestamp = new Date(parsedTs).toISOString();\n\nconst recordIds = [...new Set(toList(payload.recordIds))];\nif (recordIds.length === 0) {\n  throw new Error('At least one recordId is required in \"recordIds\" (array or comma-separated string).');\n}\nconst maxRecords = clamp($env.ROLLBACK_MAX_RECORDS, 500, 1, 10000);\nif (recordIds.length > maxRecords) {\n  throw new Error(`Too many records (${recordIds.length}). Limit is ${maxRecords} per run (ROLLBACK_MAX_RECORDS).`);\n}\n\n// HubSpot only returns property history (and current values) for properties you name explicitly.\nconst properties = [...new Set(toList(payload.properties))];\nif (properties.length === 0) {\n  throw new Error('\"properties\" is required: list the property internal names to roll back (array or comma-separated string).');\n}\n\n// Safety gates: SANDBOX_MODE defaults to true and forces dry-run no matter what the request says.\nconst sandboxMode = String($env.SANDBOX_MODE ?? 'true').trim().toLowerCase() !== 'false';\nconst dryRun = sandboxMode || !isFalse(payload.dryRun);\nconst allowLiveWrite = isTrue(payload.allowLiveWrite);\nif (!dryRun && !allowLiveWrite) {\n  throw new Error('Live rollback blocked: send \"dryRun\": false together with \"allowLiveWrite\": true (and run with SANDBOX_MODE=false).');\n}\n\nif (!String($env.HUBSPOT_TOKEN || '').trim()) {\n  throw new Error('HUBSPOT_TOKEN environment variable is not set.');\n}\nconst rawBaseUrl = String($env.HUBSPOT_BASE_URL || 'https://api.hubapi.com').trim();\nconst hubspotBaseUrl = rawBaseUrl.endsWith('/') ? rawBaseUrl.slice(0, -1) : rawBaseUrl;\nif (!hubspotBaseUrl.startsWith('https://')) {\n  throw new Error('HUBSPOT_BASE_URL must start with https://');\n}\n\nconst maxRetries = clamp(payload.maxRetries ?? $env.HUBSPOT_MAX_RETRIES, 4, 0, 8);\nconst retryBaseDelayMs = clamp(payload.retryBaseDelayMs ?? $env.HUBSPOT_RETRY_BASE_DELAY_MS, 1000, 100, 30000);\nconst runId = String(payload.runId || `pit-${Date.now()}`);\nconst operatorNote = String(payload.reason || payload.operatorNote || 'Point-in-time mass-import rollback');\n\n// NOTE: the HubSpot token is intentionally NOT carried on the items. HTTP nodes read it from $env,\n// so it can never leak into the audit report or the webhook response.\nreturn recordIds.map((recordId, index) => ({\n  json: {\n    runId,\n    operatorNote,\n    objectType,\n    recordId,\n    recordIndex: index,\n    totalRecords: recordIds.length,\n    targetTimestamp,\n    targetEpochMs: parsedTs,\n    sandboxMode,\n    dryRun,\n    allowLiveWrite,\n    properties,\n    maxRetries,\n    retryBaseDelayMs,\n    hubspotBaseUrl\n  }\n}));"
+      },
+      "id": "b1c2d3e4-0003-4000-8000-000000000003",
+      "name": "Validate & Normalize Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -780,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Fetch HubSpot record + property history with exponential backoff on 429/5xx (non-retryable errors stop immediately)\nconst item = $input.item.json;\nconst token = String($env.HUBSPOT_TOKEN || '').trim();\nconst enc = encodeURIComponent(item.properties.join(','));\n// \"properties\" returns current values; \"propertiesWithHistory\" returns versions. Both are required for a correct diff.\nconst url = `${item.hubspotBaseUrl}/crm/v3/objects/${item.objectType}/${encodeURIComponent(item.recordId)}?archived=false&properties=${enc}&propertiesWithHistory=${enc}`;\nconst headers = { Accept: 'application/json', Authorization: `Bearer ${token}` };\n\nconst sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\nconst backoff = (attempt, response) => {\n  const retryAfter = Number(response?.headers?.['retry-after']);\n  return Number.isFinite(retryAfter) && retryAfter > 0\n    ? retryAfter * 1000\n    : item.retryBaseDelayMs * Math.pow(2, attempt) + Math.floor(Math.random() * 250);\n};\n\nlet lastError = null;\nfor (let attempt = 0; attempt <= item.maxRetries; attempt++) {\n  let response;\n  try {\n    response = await $helpers.httpRequest({\n      method: 'GET',\n      url,\n      headers,\n      json: true,\n      returnFullResponse: true,\n      ignoreHttpStatusErrors: true\n    });\n  } catch (err) {\n    lastError = err;\n    if (attempt < item.maxRetries) {\n      await sleep(backoff(attempt));\n      continue;\n    }\n    break;\n  }\n\n  const statusCode = response.statusCode || 200;\n  if (statusCode >= 200 && statusCode < 300) {\n    return { json: { ...item, fetchStatus: 'ok', httpStatus: statusCode, hsRecord: response.body || {} } };\n  }\n  if (statusCode === 404) {\n    return {\n      json: {\n        ...item,\n        fetchStatus: 'not_found',\n        httpStatus: statusCode,\n        errorMessage: `Record ${item.recordId} not found in ${item.objectType}`,\n        hsRecord: null\n      }\n    };\n  }\n\n  lastError = new Error(`HubSpot GET failed with HTTP ${statusCode} for ${item.objectType}/${item.recordId}`);\n  const retryable = statusCode === 429 || statusCode >= 500;\n  if (!retryable) break;\n  if (attempt < item.maxRetries) await sleep(backoff(attempt, response));\n}\n\nreturn {\n  json: {\n    ...item,\n    fetchStatus: 'error',\n    errorMessage: lastError ? lastError.message : 'Unknown HubSpot fetch error',\n    hsRecord: null\n  }\n};",
+        "mode": "runOnceForEachItem"
+      },
+      "id": "b1c2d3e4-0004-4000-8000-000000000004",
+      "name": "Fetch Property History",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -520,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Resolve point-in-time property values and compute the dry-run diff preview\nconst { hsRecord, ...item } = $input.item.json; // drop the raw record so it never reaches the report\n\nif (item.fetchStatus !== 'ok' || !hsRecord) {\n  return {\n    json: { ...item, diffStatus: item.fetchStatus, hasChanges: false, changeCount: 0, changes: [], skippedProperties: [], patchPayload: {} }\n  };\n}\n\nconst targetMs = item.targetEpochMs;\nconst currentProps = hsRecord.properties || {};\nconst historyByProp = hsRecord.propertiesWithHistory || {};\n\n// Properties HubSpot will not (or should not) accept on PATCH\nconst systemReadOnlyKeys = new Set([\n  'hs_object_id', 'createdate', 'lastmodifieddate', 'hs_lastmodifieddate',\n  'hs_all_accessible_team_ids', 'hs_all_owner_ids', 'hs_all_team_ids', 'hs_merged_object_ids'\n]);\nconst readOnlyPrefixes = ['hs_analytics_', 'hs_date_entered_', 'hs_date_exited_', 'hs_time_in_', 'hs_v2_'];\n\nconst changes = [];\nconst skippedProperties = [];\nconst patchPayload = {};\n\nfor (const propName of item.properties) {\n  if (systemReadOnlyKeys.has(propName) || readOnlyPrefixes.some((p) => propName.startsWith(p))) {\n    skippedProperties.push({ property: propName, reason: 'system_readonly_property' });\n    continue;\n  }\n\n  const currentValue = currentProps[propName] ?? null;\n  const entries = Array.isArray(historyByProp[propName]) ? historyByProp[propName] : [];\n\n  const sortedEntries = entries\n    .map((entry) => ({\n      value: entry.value ?? null,\n      timestamp: entry.timestamp,\n      epochMs: Date.parse(entry.timestamp || ''),\n      sourceType: entry.sourceType || null,\n      sourceId: entry.sourceId || null\n    }))\n    .filter((e) => !Number.isNaN(e.epochMs))\n    .sort((a, b) => a.epochMs - b.epochMs);\n\n  const atOrBefore = sortedEntries.filter((e) => e.epochMs <= targetMs);\n  if (atOrBefore.length === 0) {\n    skippedProperties.push({\n      property: propName,\n      currentValue,\n      reason: 'no_history_at_or_before_target_timestamp',\n      earliestKnownTimestamp: sortedEntries[0]?.timestamp || null\n    });\n    continue;\n  }\n\n  const resolved = atOrBefore[atOrBefore.length - 1];\n  const targetValue = resolved.value;\n  const normalizedCurrent = currentValue === null || currentValue === undefined ? '' : String(currentValue);\n  const normalizedTarget = targetValue === null || targetValue === undefined ? '' : String(targetValue);\n\n  if (normalizedCurrent !== normalizedTarget) {\n    changes.push({\n      property: propName,\n      currentValue,\n      targetValue,\n      resolvedAtTimestamp: resolved.timestamp,\n      resolvedSourceType: resolved.sourceType,\n      resolvedSourceId: resolved.sourceId\n    });\n    patchPayload[propName] = targetValue === null ? '' : targetValue;\n  }\n}\n\nconst hasChanges = changes.length > 0;\nreturn {\n  json: {\n    ...item,\n    diffStatus: hasChanges ? 'changes_detected' : 'no_diff',\n    hasChanges,\n    changeCount: changes.length,\n    changes,\n    skippedProperties,\n    patchPayload\n  }\n};",
+        "mode": "runOnceForEachItem"
+      },
+      "id": "b1c2d3e4-0005-4000-8000-000000000005",
+      "name": "Resolve Point-in-Time Diff",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -260,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-dry-run",
+              "leftValue": "={{ $json.dryRun }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "cond-has-changes",
+              "leftValue": "={{ $json.hasChanges }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "b1c2d3e4-0006-4000-8000-000000000006",
+      "name": "Live Write & Diff Gate",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -20,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Execute the HubSpot PATCH rollback (only reachable when SANDBOX_MODE=false, dryRun=false, allowLiveWrite=true)\nconst item = $input.item.json;\nconst token = String($env.HUBSPOT_TOKEN || '').trim();\nconst url = `${item.hubspotBaseUrl}/crm/v3/objects/${item.objectType}/${encodeURIComponent(item.recordId)}`;\nconst headers = { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };\n\nconst sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\nconst backoff = (attempt, response) => {\n  const retryAfter = Number(response?.headers?.['retry-after']);\n  return Number.isFinite(retryAfter) && retryAfter > 0\n    ? retryAfter * 1000\n    : item.retryBaseDelayMs * Math.pow(2, attempt) + Math.floor(Math.random() * 250);\n};\n\nlet lastError = null;\nlet attemptsUsed = 0;\nfor (let attempt = 0; attempt <= item.maxRetries; attempt++) {\n  attemptsUsed = attempt + 1;\n  let response;\n  try {\n    response = await $helpers.httpRequest({\n      method: 'PATCH',\n      url,\n      headers,\n      body: { properties: item.patchPayload },\n      json: true,\n      returnFullResponse: true,\n      ignoreHttpStatusErrors: true\n    });\n  } catch (err) {\n    lastError = err;\n    if (attempt < item.maxRetries) {\n      await sleep(backoff(attempt));\n      continue;\n    }\n    break;\n  }\n\n  const statusCode = response.statusCode || 200;\n  if (statusCode >= 200 && statusCode < 300) {\n    return {\n      json: {\n        ...item,\n        rollbackStatus: 'rolled_back',\n        httpStatus: statusCode,\n        attemptsUsed,\n        rolledBackAt: new Date().toISOString()\n      }\n    };\n  }\n\n  lastError = new Error(\n    `HubSpot PATCH failed with HTTP ${statusCode} for ${item.objectType}/${item.recordId}: ${JSON.stringify(response.body || {})}`\n  );\n  const retryable = statusCode === 429 || statusCode >= 500;\n  if (!retryable) break; // 4xx (bad property, validation, auth) will not succeed on retry\n  if (attempt < item.maxRetries) await sleep(backoff(attempt, response));\n}\n\nreturn {\n  json: {\n    ...item,\n    rollbackStatus: 'failed',\n    attemptsUsed,\n    errorMessage: lastError ? lastError.message : 'Unknown HubSpot PATCH error',\n    rolledBackAt: null\n  }\n};",
+        "mode": "runOnceForEachItem"
+      },
+      "id": "b1c2d3e4-0007-4000-8000-000000000007",
+      "name": "Apply HubSpot Rollback PATCH",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Record dry-run preview or no-op / skipped outcome without mutating CRM\nconst item = $input.item.json;\nconst status = item.fetchStatus !== 'ok'\n  ? item.fetchStatus\n  : item.hasChanges\n    ? 'dry_run_preview'\n    : 'no_changes_needed';\n\nreturn { json: { ...item, rollbackStatus: status, attemptsUsed: 0, rolledBackAt: null } };",
+        "mode": "runOnceForEachItem"
+      },
+      "id": "b1c2d3e4-0008-4000-8000-000000000008",
+      "name": "Record Dry-Run / No-Op Preview",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        460
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "b1c2d3e4-0011-4000-8000-000000000011",
+      "name": "Merge Outcomes",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        500,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Aggregate per-record outcomes into one audit summary & Markdown report\nconst items = $input.all()\n  .map((entry) => entry.json || {})\n  .sort((a, b) => (a.recordIndex ?? 0) - (b.recordIndex ?? 0));\nconst first = items[0] || {};\n\nconst count = (fn) => items.filter(fn).length;\nconst summary = {\n  runId: first.runId || `pit-${Date.now()}`,\n  generatedAt: new Date().toISOString(),\n  objectType: first.objectType || 'unknown',\n  targetTimestamp: first.targetTimestamp || null,\n  sandboxMode: first.sandboxMode ?? true,\n  dryRun: first.dryRun ?? true,\n  operatorNote: first.operatorNote || '',\n  totalRecords: items.length,\n  rolledBackCount: count((r) => r.rollbackStatus === 'rolled_back'),\n  dryRunPreviewCount: count((r) => r.rollbackStatus === 'dry_run_preview'),\n  noChangesCount: count((r) => r.rollbackStatus === 'no_changes_needed'),\n  notFoundCount: count((r) => r.rollbackStatus === 'not_found'),\n  failedCount: count((r) => r.rollbackStatus === 'failed' || r.rollbackStatus === 'error'),\n  totalPropertyChanges: items.reduce((acc, r) => acc + (r.changeCount || 0), 0)\n};\n\nconst modeLabel = !summary.dryRun\n  ? 'LIVE ROLLBACK'\n  : summary.sandboxMode\n    ? 'DRY-RUN (SANDBOX_MODE=true, no CRM writes)'\n    : 'DRY-RUN (Preview Only)';\n\nconst lines = [\n  `# HubSpot Point-in-Time Rollback Report (${summary.runId})`,\n  `- **Object Type:** ${summary.objectType}`,\n  `- **Target Timestamp (ISO):** ${summary.targetTimestamp}`,\n  `- **Mode:** ${modeLabel}`,\n  `- **Records Processed:** ${summary.totalRecords} | **Rolled Back:** ${summary.rolledBackCount} | **Dry-Run Previews:** ${summary.dryRunPreviewCount} | **No Changes:** ${summary.noChangesCount} | **Failed:** ${summary.failedCount} | **Not Found:** ${summary.notFoundCount}`,\n  ''\n];\n\nfor (const rec of items) {\n  lines.push(`## Record ID: ${rec.recordId} — Status: ${rec.rollbackStatus}`);\n  if (rec.errorMessage) {\n    lines.push(`- **Error:** ${rec.errorMessage}`);\n  }\n  if (Array.isArray(rec.changes) && rec.changes.length > 0) {\n    for (const ch of rec.changes) {\n      lines.push(\n        `- \\`${ch.property}\\`: \\`${String(ch.currentValue)}\\` -> \\`${String(ch.targetValue)}\\` (resolved at ${ch.resolvedAtTimestamp})`\n      );\n    }\n  } else if (!rec.errorMessage) {\n    lines.push('- No differing property values found at or before targetTimestamp.');\n  }\n  if (Array.isArray(rec.skippedProperties) && rec.skippedProperties.length > 0) {\n    lines.push(`- Skipped: ${rec.skippedProperties.map((s) => `${s.property} (${s.reason})`).join(', ')}`);\n  }\n  lines.push('');\n}\n\nreturn [{ json: { summary, markdownReport: lines.join('\\n'), records: items } }];"
+      },
+      "id": "b1c2d3e4-0009-4000-8000-000000000009",
+      "name": "Build Rollback Audit Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        740,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## HubSpot Point-in-Time Rollback Workflow\n1. **Triggers:** Header-auth protected webhook (`POST /webhook/hubspot-pit-rollback`) or the Manual Sandbox Trigger (pinned sample payload).\n2. **Safety First:** `SANDBOX_MODE` defaults to `true` and forces dry-run. A live `PATCH` needs `SANDBOX_MODE=false` in the environment plus `dryRun: false` and `allowLiveWrite: true` in the request.\n3. **Diff & Rollback:** Reads `propertiesWithHistory`, resolves values at or before `targetTimestamp`, previews diffs, and applies `PATCH` with exponential backoff on `429`/`5xx` only.",
+        "height": 200,
+        "width": 400
+      },
+      "id": "b1c2d3e4-0010-4000-8000-000000000010",
+      "name": "Workflow Overview Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1080,
+        20
+      ]
+    }
+  ],
+  "connections": {
+    "Rollback API / CLI Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "Validate & Normalize Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Sandbox Trigger": {
+      "main": [
+        [
+          {
+            "node": "Validate & Normalize Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate & Normalize Config": {
+      "main": [
+        [
+          {
+            "node": "Fetch Property History",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Property History": {
+      "main": [
+        [
+          {
+            "node": "Resolve Point-in-Time Diff",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resolve Point-in-Time Diff": {
+      "main": [
+        [
+          {
+            "node": "Live Write & Diff Gate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Live Write & Diff Gate": {
+      "main": [
+        [
+          {
+            "node": "Apply HubSpot Rollback PATCH",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Dry-Run / No-Op Preview",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apply HubSpot Rollback PATCH": {
+      "main": [
+        [
+          {
+            "node": "Merge Outcomes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Dry-Run / No-Op Preview": {
+      "main": [
+        [
+          {
+            "node": "Merge Outcomes",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Outcomes": {
+      "main": [
+        [
+          {
+            "node": "Build Rollback Audit Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {
+    "Manual Sandbox Trigger": [
+      {
+        "json": {
+          "objectType": "contacts",
+          "recordIds": [
+            "101",
+            "102"
+          ],
+          "properties": [
+            "lifecyclestage",
+            "hs_lead_status"
+          ],
+          "targetTimestamp": "2026-11-30T08:00:00.000Z",
+          "dryRun": true,
+          "reason": "Sandbox sample: undo mass import"
+        }
+      }
+    ]
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "tags": [
+    {
+      "name": "hubspot"
+    },
+    {
+      "name": "rollback"
+    },
+    {
+      "name": "crm-ops"
+    }
+  ]
+}
