@@ -45,6 +45,8 @@ Accidental CSV imports, bulk workflow mutations, or malformed API integrations o
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](./assets/workflow-overview.png)
+
 ### ASCII Flow Diagram
 
 ```text
